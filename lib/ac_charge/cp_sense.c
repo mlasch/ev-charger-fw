@@ -52,7 +52,19 @@ struct cp_sense_ctx {
     k_thread_stack_t *thread_stack;
     size_t thread_stack_size;
     bool thread_started;
+
+    /*
+     * Number of remaining captures for which the SAADC offset calibration
+     * should be requested. The nRF SAADC needs an explicit offset
+     * calibration for accurate readings; we request it on the first
+     * capture after init and then periodically to compensate for
+     * temperature drift.
+     */
+    uint16_t calibrate_countdown;
 };
+
+/* Re-run SAADC calibration roughly every 30 s @ 100 ms update interval. */
+#define CP_CALIBRATE_EVERY_N_CAPTURES (30U * 1000U / CP_UPDATE_INTERVAL_MS)
 
 #if IS_ENABLED(CONFIG_ADC) && DT_NODE_EXISTS(CP_ADC_NODE)
 
@@ -100,15 +112,35 @@ static int cp_capture_samples(struct cp_sense_ctx *ctx)
         .extra_samplings = ctx->sample_count - 1U,
     };
 
+    /*
+     * Pre-fill the sequence with explicit resolution / oversampling so the
+     * driver does not inherit any leftover state from a previous call. This
+     * mirrors what the Zephyr `adc_sequence` sample does and gives more
+     * deterministic conversions on the nRF SAADC.
+     */
     struct adc_sequence sequence = {
         .buffer = ctx->samples,
         .buffer_size = ctx->sample_count * sizeof(ctx->samples[0]),
+        .resolution = ctx->adc->resolution,
+        .oversampling = ctx->adc->oversampling,
         .options = &options,
     };
 
     int ret = adc_sequence_init_dt(ctx->adc, &sequence);
     if (ret < 0) {
         return ret;
+    }
+
+    /*
+     * Request an SAADC offset calibration on the first capture and then
+     * periodically. Without this, the SAADC offset can drift (especially
+     * with temperature) by 10s of LSB and bias every CP voltage estimate.
+     */
+    if (ctx->calibrate_countdown == 0U) {
+        sequence.calibrate = true;
+        ctx->calibrate_countdown = CP_CALIBRATE_EVERY_N_CAPTURES;
+    } else {
+        ctx->calibrate_countdown--;
     }
 
     return adc_read_dt(ctx->adc, &sequence);
