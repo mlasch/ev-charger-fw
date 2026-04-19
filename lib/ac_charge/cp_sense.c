@@ -73,6 +73,26 @@ static struct cp_sense_ctx cp_ctx = {
     .thread_stack_size = K_THREAD_STACK_SIZEOF(cp_thread_stack),
 };
 
+/**
+ * Linear fit: CP wire voltage (mV) from raw ADC reading.
+ *
+ * Derived via least-squares regression on 5 calibration points that map the
+ * conditioned 0..3 V ADC input back to the actual -12..+12 V CP signal.
+ *   slope     m =  6.695580
+ *   intercept b = -10927.065174
+ *   R^2          =  0.9996
+ *
+ * @param  p_sense  Raw P_sense ADC value
+ * @return          Estimated CP voltage in mV
+ */
+static float p_sense_to_voltage(float p_sense)
+{
+    const float SLOPE = 6.695580f;
+    const float INTERCEPT = -10927.065174f;
+
+    return SLOPE * p_sense + INTERCEPT;
+}
+
 static int cp_capture_samples(struct cp_sense_ctx *ctx)
 {
     struct adc_sequence_options options = {
@@ -192,17 +212,32 @@ static void cp_measure_once(struct cp_sense_ctx *ctx)
     cp_analyze_samples(ctx, &next);
     int32_t min_mv = next.min_raw;
     int32_t max_mv = next.max_raw;
-    (void)adc_raw_to_millivolts_dt(ctx->adc, &min_mv);
-    (void)adc_raw_to_millivolts_dt(ctx->adc, &max_mv);
+    ret = adc_raw_to_millivolts_dt(ctx->adc, &min_mv);
+    if (ret < 0) {
+        LOG_ERR("Failed to convert min raw to mV: %d", ret);
+        return;
+    }
+
+    ret = adc_raw_to_millivolts_dt(ctx->adc, &max_mv);
+    if (ret < 0) {
+        LOG_ERR("Failed to convert max raw to mV: %d", ret);
+        return;
+    }
+
+    /* Convert raw ADC counts to the actual CP wire voltage (mV) using a
+     * linear fit derived from 5 calibration points (R^2 = 0.9996). */
+    int32_t real_min_mv = (int32_t)p_sense_to_voltage((float)min_mv);
+    int32_t real_max_mv = (int32_t)p_sense_to_voltage((float)max_mv);
 
     k_mutex_lock(&ctx->lock, K_FOREVER);
     ctx->latest = next;
     ctx->has_sample = true;
     k_mutex_unlock(&ctx->lock);
 
-    LOG_DBG("CP: %u Hz, %u.%u%%, raw[%d..%d], mv[%d..%d]", next.frequency_hz,
-            next.duty_per_mille / 10U, next.duty_per_mille % 10U, next.min_raw, next.max_raw,
-            (int)min_mv, (int)max_mv);
+    LOG_DBG("CP: %u Hz, %u.%u%%, raw[%d..%d], pin_mv[%d..%d], cp_mv[%d..%d]",
+            next.frequency_hz, next.duty_per_mille / 10U, next.duty_per_mille % 10U,
+            next.min_raw, next.max_raw, (int)min_mv, (int)max_mv,
+            (int)real_min_mv, (int)real_max_mv);
 }
 
 static void cp_measure_thread(void *arg1, void *arg2, void *arg3)
