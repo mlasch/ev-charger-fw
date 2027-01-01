@@ -82,7 +82,8 @@ int cp_sense_init(void);
 int cp_sense_get_latest(struct cp_measurement *out);
 
 /**
- * Initialize AC charge state machine.
+ * Initialize AC charge state machine. Returns the driver error if a
+ * stop is pending. Verify the physical output before restarting.
  */
 int ac_charge_sm_init(void);
 
@@ -92,7 +93,9 @@ int ac_charge_sm_init(void);
 int ac_charge_sm_post_event(enum ac_charge_event event);
 
 /**
- * Execute one state machine step.
+ * Execute one state machine step. Failed stops return the driver error
+ * and are retried once per step. A failed stop blocks FAULT_CLEARED
+ * until explicit reinitialization, even if a retry succeeds.
  */
 int ac_charge_sm_step(void);
 

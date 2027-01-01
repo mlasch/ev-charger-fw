@@ -128,3 +128,17 @@ These are simulator settings. Validate timing, voltage margins and settling
 on hardware. Faults between bursts can be missed. Narrow pulses require
 hardware edge timing and synchronized acquisition. The software tests do
 not establish electrical safety or compliance.
+
+## Failed pilot stop
+
+FAULT requests 0% PWM. If the driver rejects the write, the previous
+command may still be active. The state machine returns the driver error
+and retries once per step until the driver accepts 0%. The application
+also services a pending stop if initialization fails.
+
+After any rejected stop, FAULT_CLEARED cannot resume output. A pending
+stop blocks reinitialization. Once a retry succeeds, FAULT stays latched
+until an explicit restart. Check the cause and verify the actual waveform
+at J2 before restarting the bench test. The board has no independent
+driver inhibit. Software cannot guarantee shutdown if writes keep failing
+or the state machine stops running.

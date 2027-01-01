@@ -7,10 +7,17 @@
 static int16_t samples[CP_SAMPLE_COUNT];
 static uint8_t duty;
 static bool fail_pwm;
+static bool fail_stop;
+static int stop_attempts;
 
 int cp_pwm_write(uint8_t percent)
 {
-    if (fail_pwm && percent > 0) {
+    if (percent == 0) {
+        stop_attempts++;
+        if (fail_stop) {
+            return -EIO;
+        }
+    } else if (fail_pwm) {
         return -EIO;
     }
     duty = percent;
@@ -290,4 +297,104 @@ ZTEST(pilot, test_minimum_run)
     step(cp, AC_CHARGE_STATE_FAULT, 0);
 }
 
-ZTEST_SUITE(pilot, NULL, NULL, NULL, NULL, NULL);
+ZTEST(pilot, test_stop_retry)
+{
+    zassert_ok(ac_charge_sm_init());
+    step(capture(2713, 0, 0), AC_CHARGE_STATE_CONNECTED, 50);
+    struct cp_command active = cp_command_get();
+    fail_stop = true;
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_DETECTED));
+    zassert_equal(ac_charge_sm_step(), -EIO);
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+    zassert_equal(duty, 50);
+    zassert_equal(stop_attempts, 1);
+    zassert_equal(cp_command_get().percent, 50);
+    zassert_equal(cp_command_get().generation, active.generation);
+
+    /* The next step must withdraw PWM even without another event. */
+    fail_stop = false;
+    for (int i = 0; i < 4; i++) {
+        zassert_ok(ac_charge_sm_step());
+        zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+        zassert_equal(duty, 0);
+        zassert_equal(stop_attempts, 2);
+        zassert_equal(cp_command_get().percent, 0);
+        zassert_equal(cp_command_get().generation, active.generation + 1);
+    }
+}
+
+ZTEST(pilot, test_stop_failure_latches)
+{
+    zassert_ok(ac_charge_sm_init());
+    step(capture(2713, 0, 0), AC_CHARGE_STATE_CONNECTED, 50);
+    fail_stop = true;
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_DETECTED));
+    for (int i = 1; i <= 4; i++) {
+        zassert_equal(ac_charge_sm_step(), -EIO);
+        zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+        zassert_equal(duty, 50);
+        zassert_equal(stop_attempts, i);
+        zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_CLEARED));
+    }
+    zassert_equal(ac_charge_sm_init(), -EIO);
+    zassert_equal(duty, 50);
+
+    fail_stop = false;
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(stop_attempts, 5);
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_CLEARED));
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+    zassert_equal(duty, 0);
+}
+
+ZTEST(pilot, test_stop_after_start_failure)
+{
+    fail_pwm = true;
+    fail_stop = true;
+    zassert_equal(ac_charge_sm_init(), -EIO);
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+    zassert_equal(stop_attempts, 1);
+    fail_pwm = false;
+    fail_stop = false;
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(stop_attempts, 2);
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+    zassert_equal(duty, 0);
+}
+
+ZTEST(pilot, test_stop_after_clear_failure)
+{
+    zassert_ok(ac_charge_sm_init());
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_DETECTED));
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(duty, 0);
+    zassert_equal(stop_attempts, 1);
+
+    /* A failed restart needs a new stop even if the last accepted
+     * command was already zero.
+     */
+    fail_pwm = true;
+    fail_stop = true;
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_CLEARED));
+    zassert_equal(ac_charge_sm_step(), -EIO);
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+    zassert_equal(stop_attempts, 2);
+
+    fail_pwm = false;
+    fail_stop = false;
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(stop_attempts, 3);
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+    zassert_equal(duty, 0);
+}
+
+static void reset_pwm_stub(void *fixture)
+{
+    ARG_UNUSED(fixture);
+    fail_pwm = false;
+    fail_stop = false;
+    stop_attempts = 0;
+}
+
+ZTEST_SUITE(pilot, NULL, NULL, reset_pwm_stub, NULL, NULL);

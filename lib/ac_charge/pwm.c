@@ -22,11 +22,7 @@ int cp_pwm_write(uint8_t percent)
 
     uint32_t pulse_ns = (PWM_PERIOD_NS * percent) / 100U;
 
-    int ret = pwm_set_dt(&cp_pwm, PWM_PERIOD_NS, pulse_ns);
-    if (ret < 0) {
-        LOG_ERR("Failed to set PWM: %d", ret);
-    }
-    return ret;
+    return pwm_set_dt(&cp_pwm, PWM_PERIOD_NS, pulse_ns);
 }
 
 int init_ac_charge(void)

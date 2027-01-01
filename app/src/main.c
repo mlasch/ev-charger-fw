@@ -20,6 +20,14 @@ int main(void)
     ret = init_ac_charge();
     if (ret < 0) {
         LOG_ERR("init ac_charge failed, ret: %d", ret);
+        /* If both the initial command and the stop failed, keep
+         * servicing FAULT until the driver accepts the stop.
+         */
+        if (ac_charge_sm_get_state() == AC_CHARGE_STATE_FAULT) {
+            while (ac_charge_sm_step() < 0) {
+                k_sleep(K_MSEC(50));
+            }
+        }
         return ret;
     }
 
@@ -41,7 +49,7 @@ int main(void)
 
         ret = ac_charge_sm_step();
         if (ret < 0) {
-            LOG_ERR("ac_charge_sm_step failed: %d", ret);
+            LOG_ERR_RATELIMIT("ac_charge_sm_step failed: %d", ret);
         }
 
         k_sleep(K_MSEC(50));
