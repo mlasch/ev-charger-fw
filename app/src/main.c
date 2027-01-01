@@ -22,9 +22,9 @@ int main(void)
     }
 
     while (1) {
-        if (cp_sense_get_latest(&cp) == 0) {
-            ac_charge_sm_update_from_cp(&cp);
-        }
+        // if (cp_sense_get_latest(&cp) == 0) {
+        //     ac_charge_sm_update_from_cp(&cp);
+        // }
 
         ret = ac_charge_sm_step();
         if (ret < 0) {
