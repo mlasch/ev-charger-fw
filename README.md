@@ -94,14 +94,37 @@ readings before tuning any thresholds.
 
 ## Interpretation and limits
 
-The requested burst is 400 samples at 50 µs intervals. DC uses the mean.
-PWM uses separate plateau means and checks timing and the negative plateau
-for the 50% bench waveform. Frequency is inferred from the requested sample
-interval. A hardware timing measurement is still needed.
+The bench decoder requests 400 samples at 50 µs intervals. It records the
+active PWM command before the ADC read. The state machine ignores captures
+from a superseded command, even if the duty later returns to the same value.
+Only the state machine writes the PWM driver. Posting EV_READY directly
+returns -EPERM.
 
-Provisional pilot windows are 11–13 V (A), 8–10 V (B), 5–7 V (C) and 2–4 V
-(D). Only PWM can establish C or D. Invalid bursts, gaps between windows,
-ADC errors and stale data can latch FAULT in the bench build. A jumper
-change mid-burst may cause a fault. The fault action requests 0% PWM.
-Check the logs and physical output, correct the cause, then restart the
-bench test. These checks do not establish electrical safety or compliance.
+The provisional positive windows are 11–13 V (A), 8–10 V (B), 5–7 V (C)
+and 2–4 V (D). A static A or B may be recognized before PWM starts. READY
+requires a single clean burst under the 50% command with at least 18
+consecutive complete C cycles. A bad final plateau invalidates the burst
+even if the minimum cycle count was reached earlier.
+
+- At 1 kHz, expect 20 samples per period and 10 per half-cycle. Allow one
+  sample of timing error on each high and low width and on both rising
+  and falling edge intervals. Require a burst frequency of 950–1050 Hz.
+- Skip the first and last sample of each plateau for voltage checks.
+  Every remaining positive sample must be in the same state window and
+  each negative sample must be between −13 and −10 V. The logged model
+  voltages are the latest plateau estimates. Timing is inferred from the
+  requested ADC interval.
+- Allow up to 250 ms for PWM to appear after a successful 50% command.
+  Static B during this interval cannot qualify READY or extend the timer.
+  A mixed burst spanning valid levels drops READY to CONNECTED. A second
+  consecutive mixed burst latches FAULT. A clean burst can qualify again.
+- Invalid timing, clipping, bad plateaus, lost PWM after confirmation,
+  ADC failures and stale evidence latch FAULT. The 500 ms freshness limit
+  and startup deadline are checked on state-machine steps, nominally every
+  50 ms. FAULT requests 0% PWM. Verify the cause and the physical output
+  before restarting.
+
+These are simulator settings. Validate timing, voltage margins and settling
+on hardware. Faults between bursts can be missed. Narrow pulses require
+hardware edge timing and synchronized acquisition. The software tests do
+not establish electrical safety or compliance.

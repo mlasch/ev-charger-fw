@@ -5,17 +5,18 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(cp_sense, CONFIG_AC_CHARGE_LOG_LEVEL);
 
+#include "cp_control.h"
+#include "cp_decode.h"
+
 #include <zephyr/drivers/adc.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
 
-#include "cp_decode.h"
-
 #define CP_ADC_NODE DT_ALIAS(cp_adc)
 
 #define CP_UPDATE_INTERVAL_MS 100U
-#define CP_THREAD_STACK_SIZE 3072U
-#define CP_THREAD_PRIORITY 8
+#define CP_THREAD_STACK_SIZE  3072U
+#define CP_THREAD_PRIORITY    8
 
 /*
  * All mutable module state lives in this context struct. A single static
@@ -134,11 +135,13 @@ static int cp_capture_samples(struct cp_sense_ctx *ctx)
 static void cp_measure_once(struct cp_sense_ctx *ctx)
 {
     struct cp_measurement next = {0};
+    struct cp_command command = cp_command_get();
+    int64_t started_ms = k_uptime_get();
     int ret = cp_capture_samples(ctx);
 
     if (ret == 0) {
-        cp_decode(ctx->samples, CONFIG_CP_BIAS_MV, &next);
-        next.captured_ms = k_uptime_get();
+        cp_decode(ctx->samples, CONFIG_CP_BIAS_MV, command, &next);
+        next.captured_ms = started_ms;
         int32_t min_mv = next.min_raw;
         int32_t max_mv = next.max_raw;
         ret = adc_raw_to_millivolts_dt(ctx->adc, &min_mv);
@@ -146,9 +149,11 @@ static void cp_measure_once(struct cp_sense_ctx *ctx)
             ret = adc_raw_to_millivolts_dt(ctx->adc, &max_mv);
         }
         if (ret == 0) {
-            LOG_INF("valid=%d %u Hz duty=%u/1000 raw[%d..%d] pin_mv[%d..%d] model_mv[%d..%d]",
-                    next.valid, next.frequency_hz, next.duty_per_mille, next.min_raw, next.max_raw,
-                    (int)min_mv, (int)max_mv, (int)next.low_mv, (int)next.high_mv);
+            LOG_INF("CP %s cmd=%u%% cycles=%u %u Hz duty=%u/1000 raw[%d..%d] "
+                    "pin_mv[%d..%d] model_mv[%d..%d]",
+                    cp_issue_name(next.issue), command.percent, next.cycles, next.frequency_hz,
+                    next.duty_per_mille, next.min_raw, next.max_raw, (int)min_mv, (int)max_mv,
+                    (int)next.low_mv, (int)next.high_mv);
         }
     }
     if (ret < 0) {
@@ -209,7 +214,8 @@ int cp_sense_init(void)
         ctx->thread_started = true;
     }
 
-    LOG_INF("CP sensing started (%u ksps, %u ms window)", (1000000U / CP_SAMPLE_INTERVAL_US) / 1000U,
+    LOG_INF("CP sensing started (%u ksps, %u ms window)",
+            (1000000U / CP_SAMPLE_INTERVAL_US) / 1000U,
             (1000U * CP_SAMPLE_COUNT) / (1000000U / CP_SAMPLE_INTERVAL_US));
 
     return 0;
@@ -228,7 +234,7 @@ int cp_sense_get_latest(struct cp_measurement *out)
     *out = ctx->latest;
     k_mutex_unlock(&ctx->lock);
 
-    if (status == 0 && k_uptime_get() - out->captured_ms > 500) {
+    if (status == 0 && k_uptime_get() - out->captured_ms > CP_MAX_AGE_MS) {
         return -ETIMEDOUT;
     }
     return status;
