@@ -8,14 +8,15 @@ LOG_MODULE_REGISTER(charge_state, CONFIG_AC_CHARGE_LOG_LEVEL);
 #include <zephyr/kernel.h>
 #include <zephyr/smf.h>
 
-#include <lib/ac_charge.h>
+#include "cp_control.h"
 
 struct ac_sm_ctx {
     struct smf_ctx smf;
     enum ac_charge_state state;
     enum ac_charge_event pending_event;
     bool pending_event_set;
-    int pwm_error;
+    int pwm_error; /* In FAULT, a negative value means the stop is pending. */
+    bool stop_failed; /* Latched even after a successful retry. */
 };
 
 enum ac_sm_idx {
@@ -49,15 +50,19 @@ static void ac_set_state(struct ac_sm_ctx *ctx, enum ac_sm_idx idx)
     smf_set_state(SMF_CTX(ctx), &ac_states[idx]);
 }
 
+static void command_pwm(struct ac_sm_ctx *ctx, uint8_t percent)
+{
+    ctx->pwm_error = cp_pwm_write(percent);
+    if (ctx->pwm_error < 0) {
+        LOG_ERR_RATELIMIT("Failed to set PWM to %u%%: %d", percent, ctx->pwm_error);
+    }
+}
+
 static void ac_idle_entry(void *obj)
 {
     struct ac_sm_ctx *ctx = obj;
     ctx->state = AC_CHARGE_STATE_IDLE;
-    int ret = set_duty_cycle_percent(100);
-    if (ret < 0) {
-        ctx->pwm_error = ret;
-        LOG_ERR("Failed to set PWM: %d", ret);
-    }
+    command_pwm(ctx, 100);
     LOG_INF("State -> IDLE");
 }
 
@@ -84,11 +89,7 @@ static void ac_connected_entry(void *obj)
 {
     struct ac_sm_ctx *ctx = obj;
     ctx->state = AC_CHARGE_STATE_CONNECTED;
-    int ret = set_duty_cycle_percent(50);
-    if (ret < 0) {
-        ctx->pwm_error = ret;
-        LOG_ERR("Failed to set PWM: %d", ret);
-    }
+    command_pwm(ctx, 50);
     LOG_INF("State -> CONNECTED");
 }
 
@@ -194,9 +195,10 @@ static void ac_fault_entry(void *obj)
 {
     struct ac_sm_ctx *ctx = obj;
     ctx->state = AC_CHARGE_STATE_FAULT;
-    /* Withdraw the bench PWM command. No contactor is controlled here. */
-    if (set_duty_cycle_percent(0) < 0) {
-        LOG_ERR("Failed to stop pilot PWM");
+    command_pwm(ctx, 0);
+    ctx->stop_failed = ctx->pwm_error < 0;
+    if (ctx->stop_failed) {
+        LOG_ERR("Pilot stop failed, output unknown. FAULT latched");
     }
     LOG_INF("State -> FAULT");
 }
@@ -206,7 +208,15 @@ static enum smf_state_result ac_fault_run(void *obj)
     struct ac_sm_ctx *ctx = obj;
     enum ac_charge_event ev = ac_take_event_locked();
 
-    if (ev == AC_CHARGE_EVENT_FAULT_CLEARED) {
+    /* Consume clear events while retrying. A driver acknowledgement
+     * cannot verify the electrical state of the pilot.
+     */
+    if (ctx->pwm_error < 0) {
+        command_pwm(ctx, 0);
+        if (ctx->pwm_error == 0) {
+            LOG_WRN("Pilot stop accepted on retry. FAULT remains latched");
+        }
+    } else if (!ctx->stop_failed && ev == AC_CHARGE_EVENT_FAULT_CLEARED) {
         ac_set_state(ctx, AC_SM_IDLE);
     }
 
@@ -225,9 +235,13 @@ static const struct smf_state ac_states[AC_SM_COUNT] = {
 static int check_pwm_locked(void)
 {
     int ret = g_sm.pwm_error;
-    if (ret < 0) {
-        g_sm.pwm_error = 0;
+
+    if (ret < 0 && g_sm.state != AC_CHARGE_STATE_FAULT) {
         ac_set_state(&g_sm, AC_SM_FAULT);
+        /* Report a failed fallback stop in preference to the first error. */
+        if (g_sm.pwm_error < 0) {
+            return g_sm.pwm_error;
+        }
     }
     return ret;
 }
@@ -235,6 +249,12 @@ static int check_pwm_locked(void)
 int ac_charge_sm_init(void)
 {
     k_mutex_lock(&g_sm_lock, K_FOREVER);
+    if (g_sm.state == AC_CHARGE_STATE_FAULT && g_sm.pwm_error < 0) {
+        int error = g_sm.pwm_error;
+        k_mutex_unlock(&g_sm_lock);
+        return error;
+    }
+    g_sm.stop_failed = false;
     g_sm.pending_event = AC_CHARGE_EVENT_NONE;
     g_sm.pending_event_set = false;
     smf_set_initial(SMF_CTX(&g_sm), &ac_states[AC_SM_IDLE]);
