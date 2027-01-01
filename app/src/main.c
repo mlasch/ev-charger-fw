@@ -32,7 +32,10 @@ int main(void)
                 last_capture = cp.captured_ms;
                 ac_charge_sm_update_from_cp(&cp);
             } else if (ret < 0 && (ret != -EAGAIN || k_uptime_get() > 1000)) {
-                ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_DETECTED);
+                if (ac_charge_sm_get_state() != AC_CHARGE_STATE_FAULT) {
+                    LOG_ERR("Pilot measurement unavailable: %d", ret);
+                    ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_DETECTED);
+                }
             }
         }
 

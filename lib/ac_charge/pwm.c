@@ -8,13 +8,13 @@ LOG_MODULE_REGISTER(pwm, CONFIG_AC_CHARGE_LOG_LEVEL);
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/kernel.h>
 
-#include <lib/ac_charge.h>
+#include "cp_control.h"
 
 static const struct pwm_dt_spec cp_pwm = PWM_DT_SPEC_GET(DT_ALIAS(cp_pwm));
 
 #define PWM_PERIOD_NS 1000000U /* 1 ms = 1 kHz */
 
-int set_duty_cycle_percent(uint8_t percent)
+int cp_pwm_write(uint8_t percent)
 {
     if (percent > 100) {
         return -EINVAL;

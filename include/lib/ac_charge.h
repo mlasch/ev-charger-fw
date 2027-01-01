@@ -7,11 +7,33 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+struct cp_command {
+    uint32_t generation;
+    uint8_t percent;
+};
+
+enum cp_issue {
+    CP_OK,
+    CP_CLIPPED,
+    CP_BAD_PERIOD,
+    CP_BAD_DUTY,
+    CP_BAD_HIGH,
+    CP_BAD_LOW,
+    CP_LEVEL_CHANGE,
+    CP_MISSING_PWM,
+    CP_UNEXPECTED_PWM,
+    CP_INCOMPLETE,
+    CP_STALE,
+};
+
 struct cp_measurement {
-    bool valid; /* Stable DC or plausible bench PWM. */
+    struct cp_command command;
+    enum cp_issue issue;
+    uint16_t cycles; /* Complete cycles. Only use for qualification when valid. */
+    bool valid;      /* Stable DC or plausible bench PWM. */
     int32_t high_mv; /* Estimated pilot voltage, not ADC pin voltage. */
     int32_t low_mv;
-    int64_t captured_ms;
+    int64_t captured_ms; /* Uptime at the start of the ADC read. */
     uint16_t duty_per_mille;
     uint16_t frequency_hz;
     int16_t min_raw;
@@ -40,13 +62,6 @@ enum ac_charge_event {
 };
 
 /**
- * Set PWM duty cycle
- * @param percent
- * @return
- */
-int set_duty_cycle_percent(uint8_t percent);
-
-/**
  * Init AC charge
  * @return
  */
@@ -72,7 +87,7 @@ int cp_sense_get_latest(struct cp_measurement *out);
 int ac_charge_sm_init(void);
 
 /**
- * Post an external event to the state machine.
+ * Post an external event. READY requires a validated measurement.
  */
 int ac_charge_sm_post_event(enum ac_charge_event event);
 
