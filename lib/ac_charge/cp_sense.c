@@ -42,6 +42,15 @@ struct cp_sense_ctx {
     int16_t *samples;
     size_t sample_count;
 
+    /*
+     * Reusable ADC sequence. Initialized once in cp_sense_init() via
+     * adc_sequence_init_dt() and reused on every capture; only the
+     * `calibrate` flag is mutated per call to request a periodic SAADC
+     * offset calibration.
+     */
+    struct adc_sequence_options seq_options;
+    struct adc_sequence sequence;
+
     /* Latest decoded measurement, protected by `lock`. */
     struct k_mutex lock;
     struct cp_measurement_internal latest;
@@ -105,45 +114,52 @@ static float p_sense_to_voltage(float p_sense)
     return SLOPE * p_sense + INTERCEPT;
 }
 
-static int cp_capture_samples(struct cp_sense_ctx *ctx)
+static int cp_sequence_setup(struct cp_sense_ctx *ctx)
 {
-    struct adc_sequence_options options = {
+    ctx->seq_options = (struct adc_sequence_options){
         .interval_us = CP_SAMPLE_INTERVAL_US,
         .extra_samplings = ctx->sample_count - 1U,
     };
 
     /*
      * Pre-fill the sequence with explicit resolution / oversampling so the
-     * driver does not inherit any leftover state from a previous call. This
-     * mirrors what the Zephyr `adc_sequence` sample does and gives more
-     * deterministic conversions on the nRF SAADC.
+     * driver does not inherit any leftover state. This mirrors what the
+     * Zephyr `adc_sequence` sample does and gives more deterministic
+     * conversions on the nRF SAADC.
      */
-    struct adc_sequence sequence = {
+    ctx->sequence = (struct adc_sequence){
         .buffer = ctx->samples,
         .buffer_size = ctx->sample_count * sizeof(ctx->samples[0]),
         .resolution = ctx->adc->resolution,
         .oversampling = ctx->adc->oversampling,
-        .options = &options,
+        .options = &ctx->seq_options,
     };
 
-    int ret = adc_sequence_init_dt(ctx->adc, &sequence);
-    if (ret < 0) {
-        return ret;
-    }
+    /*
+     * adc_sequence_init_dt() only fills in fields derived from the DT spec
+     * (channels mask, resolution, oversampling). It is therefore safe to
+     * call exactly once at startup; the remaining fields above are static
+     * for the lifetime of the context.
+     */
+    return adc_sequence_init_dt(ctx->adc, &ctx->sequence);
+}
 
+static int cp_capture_samples(struct cp_sense_ctx *ctx)
+{
     /*
      * Request an SAADC offset calibration on the first capture and then
      * periodically. Without this, the SAADC offset can drift (especially
      * with temperature) by 10s of LSB and bias every CP voltage estimate.
      */
     if (ctx->calibrate_countdown == 0U) {
-        sequence.calibrate = true;
+        ctx->sequence.calibrate = true;
         ctx->calibrate_countdown = CP_CALIBRATE_EVERY_N_CAPTURES;
     } else {
+        ctx->sequence.calibrate = false;
         ctx->calibrate_countdown--;
     }
 
-    return adc_read_dt(ctx->adc, &sequence);
+    return adc_read_dt(ctx->adc, &ctx->sequence);
 }
 
 static void cp_analyze_samples(struct cp_sense_ctx *ctx, struct cp_measurement_internal *out)
@@ -272,6 +288,11 @@ static void cp_measure_once(struct cp_sense_ctx *ctx)
             (int)real_min_mv, (int)real_max_mv);
 }
 
+void cp_measure_once2(struct cp_sense_ctx *ctx)
+{
+    LOG_DBG("cp_measure_once2");
+}
+
 static void cp_measure_thread(void *arg1, void *arg2, void *arg3)
 {
     struct cp_sense_ctx *ctx = arg1;
@@ -279,7 +300,7 @@ static void cp_measure_thread(void *arg1, void *arg2, void *arg3)
     ARG_UNUSED(arg3);
 
     while (true) {
-        cp_measure_once(ctx);
+        cp_measure_once2(ctx);
         k_sleep(K_MSEC(CP_UPDATE_INTERVAL_MS));
     }
 }
@@ -301,6 +322,12 @@ int cp_sense_init(void)
         return ret;
     }
 
+    ret = cp_sequence_setup(ctx);
+    if (ret < 0) {
+        LOG_ERR("CP ADC sequence init failed: %d", ret);
+        return ret;
+    }
+
     if (!ctx->thread_started) {
         k_tid_t tid = k_thread_create(&ctx->thread, ctx->thread_stack, ctx->thread_stack_size,
                                       cp_measure_thread, ctx, NULL, NULL,
@@ -317,7 +344,7 @@ int cp_sense_init(void)
 
 int cp_sense_get_latest(struct cp_measurement *out)
 {
-    if (out == NULL) {
+    if (out == NULL || true) {
         return -EINVAL;
     }
 

@@ -5,9 +5,21 @@ config LIB_AC_CHARGE
     help
         Enable AC charge library for EVSE.
 
-if LIB_CAN_DEMO
+if LIB_AC_CHARGE
 
-endif # LIB_CAN_DEMO
+config SEQUENCE_SAMPLES
+	int "Number of samples to be made on the sequence for each channel."
+	default 400
+
+config SEQUENCE_RESOLUTION
+	int "Set the resolution of the sequence readings."
+	default 12
+
+config SEQUENCE_32BITS_REGISTERS
+	bool "ADC data sequences are on 32bits"
+	default n
+
+endif # LIB_AC_CHARGE
 
 module = AC_CHARGE
 module-str = AC charge library
