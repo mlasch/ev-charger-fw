@@ -14,23 +14,33 @@ int main(void)
 {
     int ret;
     struct cp_measurement cp;
+    int64_t last_capture = -1;
     LOG_INF("Start ac_charge, version %s", APP_VERSION_STRING);
 
     ret = init_ac_charge();
     if (ret < 0) {
         LOG_ERR("init ac_charge failed, ret: %d", ret);
+        return ret;
     }
 
+    LOG_INF("470k bench model, bias %d mV, transitions %s", CONFIG_CP_BIAS_MV,
+            IS_ENABLED(CONFIG_CP_BENCH_TRANSITIONS) ? "enabled" : "disabled");
     while (1) {
-        // if (cp_sense_get_latest(&cp) == 0) {
-        //     ac_charge_sm_update_from_cp(&cp);
-        // }
+        ret = cp_sense_get_latest(&cp);
+        if (IS_ENABLED(CONFIG_CP_BENCH_TRANSITIONS)) {
+            if (ret == 0 && cp.captured_ms != last_capture) {
+                last_capture = cp.captured_ms;
+                ac_charge_sm_update_from_cp(&cp);
+            } else if (ret < 0 && (ret != -EAGAIN || k_uptime_get() > 1000)) {
+                ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_DETECTED);
+            }
+        }
 
         ret = ac_charge_sm_step();
         if (ret < 0) {
             LOG_ERR("ac_charge_sm_step failed: %d", ret);
         }
 
-        k_sleep(K_SECONDS(1));
+        k_sleep(K_MSEC(50));
     }
 }

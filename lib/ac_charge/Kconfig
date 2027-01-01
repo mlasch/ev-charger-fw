@@ -7,17 +7,17 @@ config LIB_AC_CHARGE
 
 if LIB_AC_CHARGE
 
-config SEQUENCE_SAMPLES
-	int "Number of samples to be made on the sequence for each channel."
-	default 400
+config CP_BIAS_MV
+    int "Measured R4 bias supply in mV (56k/100k/470k bench divider)"
+    range 2800 3300
+    default 2944
 
-config SEQUENCE_RESOLUTION
-	int "Set the resolution of the sequence readings."
-	default 12
-
-config SEQUENCE_32BITS_REGISTERS
-	bool "ADC data sequences are on 32bits"
-	default n
+config CP_BENCH_TRANSITIONS
+    bool "Allow pilot measurements to change bench PWM"
+    depends on BOARD_NRF52840DK
+    help
+      Enable only after verifying the modified divider and PWM with
+      the isolated vehicle simulator. The default is static idle output.
 
 endif # LIB_AC_CHARGE
 

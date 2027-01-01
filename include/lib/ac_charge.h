@@ -2,11 +2,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#pragma once
+
 #include <stdbool.h>
 #include <stdint.h>
 
 struct cp_measurement {
-    bool valid;
+    bool valid; /* Stable DC or plausible bench PWM. */
+    int32_t high_mv; /* Estimated pilot voltage, not ADC pin voltage. */
+    int32_t low_mv;
+    int64_t captured_ms;
     uint16_t duty_per_mille;
     uint16_t frequency_hz;
     int16_t min_raw;
@@ -56,7 +61,8 @@ int cp_sense_init(void);
 /**
  * Get latest CP measurement.
  * @param out destination structure.
- * @return 0 when a valid sample is available, -EAGAIN if not yet available.
+ * @return 0 for a fresh capture (check valid), -EAGAIN before first capture,
+ *         -ETIMEDOUT if stale, or a driver error.
  */
 int cp_sense_get_latest(struct cp_measurement *out);
 

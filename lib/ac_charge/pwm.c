@@ -38,7 +38,7 @@ int init_ac_charge(void)
     }
 
     ret = cp_sense_init();
-    if ((ret < 0) && (ret != -ENOTSUP)) {
+    if (ret < 0) {
         return ret;
     }
 
