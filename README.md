@@ -2,8 +2,9 @@
 
 This Zephyr application exercises an isolated control pilot simulator. It has no
 verified vehicle, mains or contactor control. Keep the simulator isolated from
-vehicles and mains. The software requests a static high pilot at startup even
-in monitor mode.
+vehicles and mains. Ordinary startup requests a static high pilot even in
+monitor mode. A watchdog or CPU lockup reset on the nRF52840 DK starts
+directly in latched FAULT.
 
 ## Build and test
 
@@ -41,7 +42,7 @@ The emulator runs the decoder and Zephyr SMF with synthetic samples and a
 stub PWM driver. Look for PROJECT EXECUTION SUCCESSFUL, then exit QEMU with
 Ctrl+A followed by X. No board is required.
 
-The default monitor keeps the idle command at 100% and logs ADC bursts.
+On a normal boot the default monitor requests 100% and logs ADC bursts.
 Only the nRF52840 bench configuration enables automatic transitions.
 The nRF7002 DK is a compile check only. Its 1.8 V inputs are incompatible
 with this divider.
@@ -94,19 +95,81 @@ readings before tuning any thresholds.
 
 ## Interpretation and limits
 
-The requested burst is 400 samples at 50 µs intervals. DC uses the mean.
-PWM uses separate plateau means and checks timing and the negative plateau
-for the 50% bench waveform. Frequency is inferred from the requested sample
-interval. A hardware timing measurement is still needed.
+The bench decoder requests 400 samples at 50 µs intervals. It records the
+active PWM command before the ADC read. The state machine ignores captures
+from a superseded command, even if the duty later returns to the same value.
+Only the state machine writes the PWM driver. Posting EV_READY directly
+returns -EPERM.
 
-Provisional pilot windows are 11–13 V (A), 8–10 V (B), 5–7 V (C) and 2–4 V
-(D). Only PWM can establish C or D. Invalid bursts, gaps between windows,
-ADC errors and stale data can latch FAULT in the bench build. A jumper
-change mid-burst may cause a fault. The fault action requests 0% PWM.
-Check the logs and physical output, correct the cause, then restart the
-bench test. These checks do not establish electrical safety or compliance.
+The provisional positive windows are 11–13 V (A), 8–10 V (B), 5–7 V (C)
+and 2–4 V (D). A static A or B may be recognized before PWM starts. READY
+requires a single clean burst under the 50% command with at least 18
+consecutive complete C cycles. A bad final plateau invalidates the burst
+even if the minimum cycle count was reached earlier.
 
-## Failed pilot stop
+- At 1 kHz, expect 20 samples per period and 10 per half-cycle. Allow one
+  sample of timing error on each high and low width and on both rising
+  and falling edge intervals. Require a burst frequency of 950–1050 Hz.
+- Skip the first and last sample of each plateau for voltage checks.
+  Every remaining positive sample must be in the same state window and
+  each negative sample must be between −13 and −10 V. The logged model
+  voltages are the latest plateau estimates. Timing is inferred from the
+  requested ADC interval.
+- Allow up to 250 ms for PWM to appear after a successful 50% command.
+  Static B during this interval cannot qualify READY or extend the timer.
+  A mixed burst spanning valid levels drops READY to CONNECTED. A second
+  consecutive mixed burst latches FAULT. A clean burst can qualify again.
+- Invalid timing, clipping, bad plateaus, lost PWM after confirmation,
+  ADC failures and stale evidence latch FAULT. The 500 ms freshness limit
+  and startup deadline are checked on state-machine steps, nominally every
+  50 ms. FAULT requests 0% PWM. Verify the cause and the physical output
+  before restarting.
+
+These are simulator settings. Validate timing, voltage margins and settling
+on hardware. Faults between bursts can be missed. Narrow pulses require
+hardware edge timing and synchronized acquisition. The software tests do
+not establish electrical safety or compliance.
+
+## Watchdog and pilot shutdown
+
+Both nRF52840 DK builds enable the [Nordic hardware watchdog](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/wdt.html)
+with a nominal one-second timeout. Only the main loop feeds it, after
+each state-machine step (normally every 50 ms). It continues counting
+during sleep and debugger halts. A responsive loop continues feeding
+during FAULT so it can monitor the output and retry failed stops.
+
+A watchdog or CPU lockup reset, a reset-cause read failure or a watchdog
+setup error starts directly in FAULT. The firmware requests 0% without
+first issuing the normal 100% command. The DK overlay removes the LED
+pin's inherited inversion from P0.04. Use R12 (10 kΩ from J4.3 to J4.2)
+to pull the pin low while it is high impedance. A normal reset can
+restart the monitor or bench sequence. Check the cause before restarting.
+
+### Check the stopped output
+
+A successful 0% write starts a new command generation. Both builds keep
+checking PILOT_SENSE in FAULT. They ignore earlier generations and bursts
+starting less than 2 ms after the write. The first qualifying burst must
+arrive within 500 ms, with a fresh burst at least every 500 ms thereafter.
+The provisional DC check requires a span below 64 ADC counts and both
+extrema within −13 to −10 V after conversion. Zero duty is expected to
+produce a negative DC pilot on this circuit with both driver rails up.
+
+- `Pilot stop observed` reports an in-window burst. An ordinary fault
+  requires fresh evidence and a subsequent explicit FAULT_CLEARED event
+  to return to idle. The application does not automatically issue one.
+- `Pilot shutdown unverified` latches FAULT on a mismatch, ADC error or
+  timeout. The next step reasserts 0% once. Later good measurements
+  cannot clear this latch. A watchdog boot also requires a restart.
+
+The QEMU tests model the watchdog deadline and reset cause, exercise the
+state machine with synthetic ADC captures and stub out the PWM writer.
+They cannot measure the Nordic reset delay, the physical pin level or
+the signal between captures. On an isolated simulator, verify power-up,
+reset, a halted loop at 50% and a commanded stop at P0.04 and J2 with
+suitable instruments. Confirm the divider limits before attaching A0.
+
+### Rejected stop writes
 
 FAULT requests 0% PWM. If the driver rejects the write, the previous
 command may still be active. The state machine returns the driver error
