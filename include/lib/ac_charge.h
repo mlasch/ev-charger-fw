@@ -40,6 +40,13 @@ struct cp_measurement {
     int16_t max_raw;
 };
 
+enum ac_stop_status {
+    AC_STOP_INACTIVE,
+    AC_STOP_PENDING,
+    AC_STOP_OBSERVED,
+    AC_STOP_UNVERIFIED,
+};
+
 enum ac_charge_state {
     AC_CHARGE_STATE_IDLE = 0,
     AC_CHARGE_STATE_CONNECTED,
@@ -62,10 +69,9 @@ enum ac_charge_event {
 };
 
 /**
- * Init AC charge
- * @return
+ * Initialize sensing and start directly in latched FAULT if requested.
  */
-int init_ac_charge(void);
+int init_ac_charge(bool start_in_fault);
 
 /**
  * Init Control Pilot ADC sensing.
@@ -86,6 +92,12 @@ int cp_sense_get_latest(struct cp_measurement *out);
  * stop is pending. Verify the physical output before restarting.
  */
 int ac_charge_sm_init(void);
+
+/** Start in latched FAULT without issuing any positive duty command. */
+int ac_charge_sm_init_fault(void);
+
+/** Report ADC evidence for the current stop. A mismatch latches until restart. */
+enum ac_stop_status ac_charge_sm_stop_status(void);
 
 /**
  * Post an external event. READY requires a validated measurement.

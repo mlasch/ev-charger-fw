@@ -2,8 +2,9 @@
 
 This Zephyr application exercises an isolated control pilot simulator. It has no
 verified vehicle, mains or contactor control. Keep the simulator isolated from
-vehicles and mains. The software requests a static high pilot at startup even
-in monitor mode.
+vehicles and mains. Ordinary startup requests a static high pilot even in
+monitor mode. A watchdog or CPU lockup reset on the nRF52840 DK starts
+directly in latched FAULT.
 
 ## Build and test
 
@@ -41,7 +42,7 @@ The emulator runs the decoder and Zephyr SMF with synthetic samples and a
 stub PWM driver. Look for PROJECT EXECUTION SUCCESSFUL, then exit QEMU with
 Ctrl+A followed by X. No board is required.
 
-The default monitor keeps the idle command at 100% and logs ADC bursts.
+On a normal boot the default monitor requests 100% and logs ADC bursts.
 Only the nRF52840 bench configuration enables automatic transitions.
 The nRF7002 DK is a compile check only. Its 1.8 V inputs are incompatible
 with this divider.
@@ -129,7 +130,46 @@ on hardware. Faults between bursts can be missed. Narrow pulses require
 hardware edge timing and synchronized acquisition. The software tests do
 not establish electrical safety or compliance.
 
-## Failed pilot stop
+## Watchdog and pilot shutdown
+
+Both nRF52840 DK builds enable the [Nordic hardware watchdog](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/wdt.html)
+with a nominal one-second timeout. Only the main loop feeds it, after
+each state-machine step (normally every 50 ms). It continues counting
+during sleep and debugger halts. A responsive loop continues feeding
+during FAULT so it can monitor the output and retry failed stops.
+
+A watchdog or CPU lockup reset, a reset-cause read failure or a watchdog
+setup error starts directly in FAULT. The firmware requests 0% without
+first issuing the normal 100% command. The DK overlay removes the LED
+pin's inherited inversion from P0.04. Use R12 (10 kΩ from J4.3 to J4.2)
+to pull the pin low while it is high impedance. A normal reset can
+restart the monitor or bench sequence. Check the cause before restarting.
+
+### Check the stopped output
+
+A successful 0% write starts a new command generation. Both builds keep
+checking PILOT_SENSE in FAULT. They ignore earlier generations and bursts
+starting less than 2 ms after the write. The first qualifying burst must
+arrive within 500 ms, with a fresh burst at least every 500 ms thereafter.
+The provisional DC check requires a span below 64 ADC counts and both
+extrema within −13 to −10 V after conversion. Zero duty is expected to
+produce a negative DC pilot on this circuit with both driver rails up.
+
+- `Pilot stop observed` reports an in-window burst. An ordinary fault
+  requires fresh evidence and a subsequent explicit FAULT_CLEARED event
+  to return to idle. The application does not automatically issue one.
+- `Pilot shutdown unverified` latches FAULT on a mismatch, ADC error or
+  timeout. The next step reasserts 0% once. Later good measurements
+  cannot clear this latch. A watchdog boot also requires a restart.
+
+The QEMU tests model the watchdog deadline and reset cause, exercise the
+state machine with synthetic ADC captures and stub out the PWM writer.
+They cannot measure the Nordic reset delay, the physical pin level or
+the signal between captures. On an isolated simulator, verify power-up,
+reset, a halted loop at 50% and a commanded stop at P0.04 and J2 with
+suitable instruments. Confirm the divider limits before attaching A0.
+
+### Rejected stop writes
 
 FAULT requests 0% PWM. If the driver rejects the write, the previous
 command may still be active. The state machine returns the driver error

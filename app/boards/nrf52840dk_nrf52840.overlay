@@ -40,6 +40,8 @@
 &pinctrl {
     pwm0_default: pwm0_default {
         group1 {
+            /* Do not inherit the DK LED pin's active-low startup level. */
+            /delete-property/ nordic,invert;
             psels = <NRF_PSEL(PWM_OUT0, 0, 4)>;
         };
     };

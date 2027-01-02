@@ -9,6 +9,7 @@ static uint8_t duty;
 static bool fail_pwm;
 static bool fail_stop;
 static int stop_attempts;
+static int positive_attempts;
 
 int cp_pwm_write(uint8_t percent)
 {
@@ -17,8 +18,11 @@ int cp_pwm_write(uint8_t percent)
         if (fail_stop) {
             return -EIO;
         }
-    } else if (fail_pwm) {
-        return -EIO;
+    } else {
+        positive_attempts++;
+        if (fail_pwm) {
+            return -EIO;
+        }
     }
     duty = percent;
     return 0;
@@ -371,6 +375,10 @@ ZTEST(pilot, test_stop_after_clear_failure)
     zassert_equal(duty, 0);
     zassert_equal(stop_attempts, 1);
 
+    k_msleep(3);
+    step(capture(1075, 0, 0), AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_OBSERVED);
+
     /* A failed restart needs a new stop even if the last accepted
      * command was already zero.
      */
@@ -389,12 +397,140 @@ ZTEST(pilot, test_stop_after_clear_failure)
     zassert_equal(duty, 0);
 }
 
+static void stop_from_connected(void)
+{
+    connect_dc();
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_DETECTED));
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(duty, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_PENDING);
+    k_msleep(3);
+}
+
+static void clear_must_stay_stopped(void)
+{
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_CLEARED));
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_FAULT);
+    zassert_equal(duty, 0);
+}
+
+ZTEST(pilot, test_watchdog_boot_stays_stopped)
+{
+    /* Simulate a reset while the previous instance was offering PWM. */
+    connect_dc();
+    positive_attempts = 0;
+    zassert_ok(ac_charge_sm_init_fault());
+    zassert_equal(positive_attempts, 0);
+    zassert_equal(stop_attempts, 1);
+    zassert_equal(duty, 0);
+    k_msleep(3);
+    step(capture(1075, 0, 0), AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_OBSERVED);
+    clear_must_stay_stopped();
+    zassert_equal(positive_attempts, 0);
+}
+
+ZTEST(pilot, test_stop_requires_current_negative_dc)
+{
+    stop_from_connected();
+    clear_must_stay_stopped();
+    struct cp_measurement cp = capture(1075, 0, 0);
+    cp.command.generation--;
+    step(cp, AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_PENDING);
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_CLEARED));
+    step(capture(1075, 0, 0), AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_OBSERVED);
+    zassert_ok(ac_charge_sm_post_event(AC_CHARGE_EVENT_FAULT_CLEARED));
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(ac_charge_sm_get_state(), AC_CHARGE_STATE_IDLE);
+    zassert_equal(duty, 100);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_INACTIVE);
+}
+
+ZTEST(pilot, test_stop_still_switching)
+{
+    stop_from_connected();
+    step(capture(2713, 1075, 20), AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_UNVERIFIED);
+    zassert_equal(stop_attempts, 2);
+    step(capture(1075, 0, 0), AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_UNVERIFIED);
+    clear_must_stay_stopped();
+}
+
+ZTEST(pilot, test_stop_negative_extrema)
+{
+    stop_from_connected();
+    zassert_equal(capture(2953, 0, 0).issue, CP_BAD_LOW);
+    zassert_equal(capture(4095, 0, 0).issue, CP_CLIPPED);
+    /* A single outlier escapes both the mean and the 64-count span check. */
+    zassert_true(capture(1155, 0, 0).valid);
+    samples[CP_SAMPLE_COUNT - 1] = 1200;
+    struct cp_measurement cp = decode();
+    zassert_equal(cp.issue, CP_BAD_LOW);
+    step(cp, AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_UNVERIFIED);
+    clear_must_stay_stopped();
+}
+
+ZTEST(pilot, test_stop_timeout_without_capture)
+{
+    stop_from_connected();
+    k_msleep(CP_MAX_AGE_MS + 10);
+    clear_must_stay_stopped();
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_UNVERIFIED);
+    zassert_equal(stop_attempts, 2);
+}
+
+ZTEST(pilot, test_stop_expired_evidence)
+{
+    stop_from_connected();
+    struct cp_measurement cp = capture(1075, 0, 0);
+    step(cp, AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_OBSERVED);
+    k_msleep(CP_MAX_AGE_MS + 10);
+    step(cp, AC_CHARGE_STATE_FAULT, 0);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_UNVERIFIED);
+    clear_must_stay_stopped();
+}
+
+ZTEST(pilot, test_stop_adc_failure)
+{
+    stop_from_connected();
+    step(capture(1075, 0, 0), AC_CHARGE_STATE_FAULT, 0);
+    ac_charge_sm_update_from_cp(NULL);
+    clear_must_stay_stopped();
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_UNVERIFIED);
+}
+
+ZTEST(pilot, test_stop_reassertion_failure)
+{
+    stop_from_connected();
+    fail_stop = true;
+    ac_charge_sm_update_from_cp(&(struct cp_measurement){
+        .command = cp_command_get(),
+        .captured_ms = k_uptime_get(),
+        .issue = CP_UNEXPECTED_PWM,
+    });
+    zassert_equal(stop_attempts, 1);
+    zassert_equal(ac_charge_sm_step(), -EIO);
+    zassert_equal(stop_attempts, 2);
+    fail_stop = false;
+    zassert_ok(ac_charge_sm_step());
+    zassert_equal(stop_attempts, 3);
+    zassert_equal(ac_charge_sm_stop_status(), AC_STOP_UNVERIFIED);
+    clear_must_stay_stopped();
+}
+
 static void reset_pwm_stub(void *fixture)
 {
     ARG_UNUSED(fixture);
     fail_pwm = false;
     fail_stop = false;
     stop_attempts = 0;
+    positive_attempts = 0;
 }
 
 ZTEST_SUITE(pilot, NULL, NULL, reset_pwm_stub, NULL, NULL);

@@ -55,6 +55,11 @@ const char *cp_issue_name(enum cp_issue issue)
 #define PERIOD_SAMPLES (1000U / CP_SAMPLE_INTERVAL_US)
 #define EDGE_GUARD     1U
 
+bool cp_negative_plateau(int32_t mv)
+{
+    return mv >= -13000 && mv <= -10000;
+}
+
 /* Check every interior sample, even in a partial first or last plateau.
  * One sample at either end may be settling. Never use edge samples for
  * voltage or discard a bad plateau by pooling it with other cycles.
@@ -80,7 +85,7 @@ static enum cp_issue check_plateau(const int16_t *samples, unsigned int length, 
                 changed = true;
             }
             level = observed;
-        } else if (mv < -13000 || mv > -10000) {
+        } else if (!cp_negative_plateau(mv)) {
             return CP_BAD_LOW;
         }
         sum += samples[i];
@@ -182,7 +187,15 @@ void cp_decode(const int16_t samples[CP_SAMPLE_COUNT], int32_t bias_mv, struct c
     } else if (out->max_raw - out->min_raw < 64) {
         out->high_mv = cp_from_pin_mv(mean_mv(sum, CP_SAMPLE_COUNT), bias_mv);
         out->low_mv = out->high_mv;
-        if (command.percent > 0 && command.percent < 100) {
+        if (command.percent == 0) {
+            /* The divider model is monotonic. Both extrema must be in
+             * the negative window, even for a nearly flat burst.
+             */
+            if (!cp_negative_plateau(cp_from_pin_mv(mean_mv(out->min_raw, 1), bias_mv)) ||
+                !cp_negative_plateau(cp_from_pin_mv(mean_mv(out->max_raw, 1), bias_mv))) {
+                out->issue = CP_BAD_LOW;
+            }
+        } else if (command.percent < 100) {
             out->issue = CP_MISSING_PWM;
         }
     } else {

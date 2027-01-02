@@ -5,10 +5,10 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(pwm, CONFIG_AC_CHARGE_LOG_LEVEL);
 
+#include "cp_control.h"
+
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/kernel.h>
-
-#include "cp_control.h"
 
 static const struct pwm_dt_spec cp_pwm = PWM_DT_SPEC_GET(DT_ALIAS(cp_pwm));
 
@@ -25,7 +25,7 @@ int cp_pwm_write(uint8_t percent)
     return pwm_set_dt(&cp_pwm, PWM_PERIOD_NS, pulse_ns);
 }
 
-int init_ac_charge(void)
+int init_ac_charge(bool start_in_fault)
 {
     int ret;
     if (!pwm_is_ready_dt(&cp_pwm)) {
@@ -38,10 +38,5 @@ int init_ac_charge(void)
         return ret;
     }
 
-    ret = ac_charge_sm_init();
-    if (ret < 0) {
-        return ret;
-    }
-
-    return 0;
+    return start_in_fault ? ac_charge_sm_init_fault() : ac_charge_sm_init();
 }

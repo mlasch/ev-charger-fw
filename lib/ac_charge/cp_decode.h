@@ -19,6 +19,7 @@ enum cp_level {
     CP_LEVEL_D,
 };
 
+bool cp_negative_plateau(int32_t mv);
 enum cp_level cp_level_from_mv(int32_t mv);
 const char *cp_issue_name(enum cp_issue issue);
 int32_t cp_from_pin_mv(int32_t pin_mv, int32_t bias_mv);

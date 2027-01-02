@@ -12,15 +12,20 @@ LOG_MODULE_REGISTER(charge_state, CONFIG_AC_CHARGE_LOG_LEVEL);
 #include <zephyr/smf.h>
 
 /* Allow two nominal 120 ms acquisition intervals after starting PWM. */
-#define CP_PWM_SETTLE_MS 250
+#define CP_PWM_SETTLE_MS  250
+/* The Nordic stop is asynchronous. Skip bursts starting within two periods. */
+#define CP_STOP_SETTLE_MS 2
 
 struct ac_sm_ctx {
     struct smf_ctx smf;
     enum ac_charge_state state;
     enum ac_charge_event pending_event;
     bool pending_event_set;
-    int pwm_error; /* In FAULT, a negative value means the stop is pending. */
-    bool stop_failed; /* Latched even after a successful retry. */
+    int pwm_error;      /* In FAULT, a negative value means the stop is pending. */
+    bool fault_latched; /* Failed stop or watchdog boot requires a restart. */
+    bool reassert_stop;
+    enum ac_stop_status stop_status;
+    int64_t stopped_ms;
     struct cp_command command;
     int64_t settle_until_ms;
     int64_t last_capture_ms;
@@ -76,6 +81,11 @@ static void command_pwm(struct ac_sm_ctx *ctx, uint8_t percent)
     if (ctx->pwm_error < 0) {
         LOG_ERR_RATELIMIT("Failed to set PWM to %u%%: %d", percent, ctx->pwm_error);
         return;
+    }
+    if (percent == 0) {
+        ctx->stopped_ms = k_uptime_get();
+    } else {
+        ctx->stop_status = AC_STOP_INACTIVE;
     }
     ctx->command.percent = percent;
     ctx->command.generation++;
@@ -222,11 +232,64 @@ static void ac_fault_entry(void *obj)
     struct ac_sm_ctx *ctx = obj;
     ctx->state = AC_CHARGE_STATE_FAULT;
     command_pwm(ctx, 0);
-    ctx->stop_failed = ctx->pwm_error < 0;
-    if (ctx->stop_failed) {
+    ctx->stop_status = AC_STOP_PENDING;
+    if (ctx->pwm_error < 0) {
+        ctx->fault_latched = true;
         LOG_ERR("Pilot stop failed, output unknown. FAULT latched");
     }
     LOG_INF("State -> FAULT");
+}
+
+static void reject_stop(struct ac_sm_ctx *ctx, enum cp_issue issue)
+{
+    if (ctx->stop_status != AC_STOP_UNVERIFIED) {
+        LOG_ERR("Pilot shutdown unverified: %s. FAULT latched", cp_issue_name(issue));
+        ctx->stop_status = AC_STOP_UNVERIFIED;
+        ctx->fault_latched = true;
+        /* Only the state machine step should issue the next write. */
+        ctx->reassert_stop = true;
+    }
+}
+
+static void check_stop_timeout(struct ac_sm_ctx *ctx)
+{
+    int64_t since = ctx->last_capture_ms < 0 ? ctx->stopped_ms : ctx->last_capture_ms;
+    if (ctx->pwm_error == 0 && k_uptime_get() - since > CP_MAX_AGE_MS) {
+        reject_stop(ctx, CP_STALE);
+    }
+}
+
+static void observe_stop(const struct cp_measurement *cp)
+{
+    if (g_sm.pwm_error < 0 || g_sm.stop_status == AC_STOP_UNVERIFIED) {
+        return;
+    }
+    check_stop_timeout(&g_sm);
+    if (g_sm.stop_status == AC_STOP_UNVERIFIED) {
+        return;
+    }
+    if (!cp) {
+        reject_stop(&g_sm, CP_INCOMPLETE);
+        return;
+    }
+    if (cp->command.generation != g_sm.command.generation || cp->command.percent != 0 ||
+        cp->captured_ms < g_sm.stopped_ms + CP_STOP_SETTLE_MS ||
+        cp->captured_ms <= g_sm.last_capture_ms) {
+        return;
+    }
+    int64_t age = k_uptime_get() - cp->captured_ms;
+    if (age < 0 || age > CP_MAX_AGE_MS) {
+        reject_stop(&g_sm, CP_STALE);
+    } else if (!cp->valid || cp->issue != CP_OK || cp->frequency_hz || cp->cycles ||
+               cp->low_mv != cp->high_mv || !cp_negative_plateau(cp->low_mv)) {
+        reject_stop(&g_sm, cp->issue == CP_OK ? CP_BAD_LOW : cp->issue);
+    } else {
+        if (g_sm.stop_status != AC_STOP_OBSERVED) {
+            LOG_INF("Pilot stop observed at %d mV", (int)cp->low_mv);
+        }
+        g_sm.stop_status = AC_STOP_OBSERVED;
+        g_sm.last_capture_ms = cp->captured_ms;
+    }
 }
 
 static enum smf_state_result ac_fault_run(void *obj)
@@ -237,12 +300,15 @@ static enum smf_state_result ac_fault_run(void *obj)
     /* Consume clear events while retrying. A driver acknowledgement
      * cannot verify the electrical state of the pilot.
      */
-    if (ctx->pwm_error < 0) {
+    check_stop_timeout(ctx);
+    if (ctx->pwm_error < 0 || ctx->reassert_stop) {
+        ctx->reassert_stop = false;
         command_pwm(ctx, 0);
         if (ctx->pwm_error == 0) {
             LOG_WRN("Pilot stop accepted on retry. FAULT remains latched");
         }
-    } else if (!ctx->stop_failed && ev == AC_CHARGE_EVENT_FAULT_CLEARED) {
+    } else if (!ctx->fault_latched && ctx->stop_status == AC_STOP_OBSERVED &&
+               ev == AC_CHARGE_EVENT_FAULT_CLEARED) {
         ac_set_state(ctx, AC_SM_IDLE);
     }
 
@@ -272,7 +338,7 @@ static int check_pwm_locked(void)
     return ret;
 }
 
-int ac_charge_sm_init(void)
+static int init_state(bool start_in_fault)
 {
     k_mutex_lock(&g_sm_lock, K_FOREVER);
     if (g_sm.state == AC_CHARGE_STATE_FAULT && g_sm.pwm_error < 0) {
@@ -280,16 +346,36 @@ int ac_charge_sm_init(void)
         k_mutex_unlock(&g_sm_lock);
         return error;
     }
-    g_sm.stop_failed = false;
+    g_sm.fault_latched = start_in_fault;
+    g_sm.reassert_stop = false;
+    g_sm.stop_status = AC_STOP_INACTIVE;
     g_sm.pending_event = AC_CHARGE_EVENT_NONE;
     g_sm.pending_event_set = false;
     g_sm.command.percent = UINT8_MAX;
     g_sm.pwm_error = 0;
-    smf_set_initial(SMF_CTX(&g_sm), &ac_states[AC_SM_IDLE]);
+    smf_set_initial(SMF_CTX(&g_sm), &ac_states[start_in_fault ? AC_SM_FAULT : AC_SM_IDLE]);
     int ret = check_pwm_locked();
     k_mutex_unlock(&g_sm_lock);
 
     return ret;
+}
+
+int ac_charge_sm_init(void)
+{
+    return init_state(false);
+}
+
+int ac_charge_sm_init_fault(void)
+{
+    return init_state(true);
+}
+
+enum ac_stop_status ac_charge_sm_stop_status(void)
+{
+    k_mutex_lock(&g_sm_lock, K_FOREVER);
+    enum ac_stop_status status = g_sm.stop_status;
+    k_mutex_unlock(&g_sm_lock);
+    return status;
 }
 
 int ac_charge_sm_post_event(enum ac_charge_event event)
@@ -303,6 +389,12 @@ int ac_charge_sm_post_event(enum ac_charge_event event)
     }
 
     k_mutex_lock(&g_sm_lock, K_FOREVER);
+    if (event == AC_CHARGE_EVENT_FAULT_CLEARED && g_sm.state == AC_CHARGE_STATE_FAULT &&
+        (g_sm.fault_latched || g_sm.stop_status != AC_STOP_OBSERVED)) {
+        /* Do not queue a clear while waiting for a later capture. */
+        k_mutex_unlock(&g_sm_lock);
+        return 0;
+    }
     if (g_sm.pending_event != AC_CHARGE_EVENT_FAULT_DETECTED) {
         g_sm.pending_event = event;
         g_sm.pending_event_set = true;
@@ -415,8 +507,9 @@ static enum ac_charge_event classify_cp(const struct cp_measurement *cp)
 void ac_charge_sm_update_from_cp(const struct cp_measurement *cp)
 {
     k_mutex_lock(&g_sm_lock, K_FOREVER);
-    if (g_sm.state != AC_CHARGE_STATE_FAULT &&
-        g_sm.pending_event != AC_CHARGE_EVENT_FAULT_DETECTED) {
+    if (g_sm.state == AC_CHARGE_STATE_FAULT) {
+        observe_stop(cp);
+    } else if (g_sm.pending_event != AC_CHARGE_EVENT_FAULT_DETECTED) {
         enum ac_charge_event event = classify_cp(cp);
         if (event != AC_CHARGE_EVENT_NONE) {
             g_sm.pending_event = event;
